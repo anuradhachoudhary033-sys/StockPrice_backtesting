@@ -14,6 +14,7 @@ from engine import (
     LISTED_COMPANIES,
     build_dataset,
     compute_features,
+    generate_live_signal,
     load_synthetic_data,
     load_yfinance_data,
     plot_equity_and_drawdown,
@@ -227,3 +228,25 @@ def test_tc07_listed_companies_and_yfinance_loader(monkeypatch):
 
     with pytest.raises(ValueError, match="At least 200"):
         load_yfinance_data("SHORT_IPO", period="5y")
+
+
+def test_tc08_generate_live_signal_zero_leakage(synthetic_close):
+    """
+    Verify `generate_live_signal` predicts on the final unlabelled bar without
+    dropping it, trains strictly on completed past days, and returns all required fields.
+    """
+    live = generate_live_signal(synthetic_close)
+
+    assert live["signal"] in {"BUY", "SELL / STAY IN CASH"}
+    assert 50.0 <= live["confidence"] <= 100.0
+    assert 0.0 <= live["prob_up"] <= 100.0
+    assert live["latest_price"] == pytest.approx(float(synthetic_close.iloc[-1]))
+    assert live["latest_date"] == synthetic_close.index[-1].strftime("%Y-%m-%d")
+    assert live["train_days_used"] == 2450
+    assert isinstance(live["as_of"], str) and len(live["as_of"]) > 0
+
+    snap = live["feature_snapshot"]
+    assert "14-Day RSI" in snap
+    assert "10d vs 50d Trend" in snap
+    assert "10-Day Volatility" in snap
+    assert len(live["indicator_rows"]) == 7

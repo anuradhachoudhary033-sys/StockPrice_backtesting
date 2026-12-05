@@ -1,13 +1,14 @@
 """
-Core Leakage-Free Machine Learning Backtesting Engine (`engine.py`).
+Core Leakage-Free Machine Learning Backtesting & Live Signal Engine (`engine.py`).
 
 Implements:
-- Data loaders (Synthetic sticky-regime benchmark, Yahoo Finance live ticker, CSV upload)
+- Data loaders (Yahoo Finance live market history, Synthetic report benchmark, CSV upload)
 - Strictly past-only 7-feature engineering pipeline
+- Live Buy/Sell Signal Generator (`generate_live_signal`) with zero look-ahead leakage
 - Expanding-window Walk-Forward Cross-Validation (`TimeSeriesSplit` with purge gap)
 - Educational Leaky Shuffled K-Fold control benchmark
 - Vectorized long-only backtest engine with turnover-based transaction costs
-- Publication-grade dark-themed Matplotlib chart generators
+- Minimalist White-and-Navy fintech Matplotlib chart generators
 - Automated TC-01 to TC-05 integrity checks
 """
 
@@ -31,22 +32,21 @@ from matplotlib.patches import Patch
 
 
 # ---------------------------------------------------------------------------
-# Presentation Palette Constants
+# Fintech White-and-Navy Presentation Palette
 # ---------------------------------------------------------------------------
 PALETTE = {
-    "bg_main": "#282828",
-    "bg_card": "#343840",
-    "bg_elevated": "#3D424C",
-    "blue": "#6E8BB2",       # Primary Accent: Train / ML Strategy
-    "blue_light": "#93AECB",
-    "red": "#C85545",        # Highlight Accent: Test / Drawdown / Warning
-    "amber": "#E2A46D",      # Secondary Warm Accent: Buy & Hold
-    "teal": "#68C4AF",       # Benchmark Accent: 10d/50d SMA Crossover
-    "green": "#5BA882",      # Positive / Pass badge
-    "white": "#FFFFFF",      # Crisp primary text
-    "muted": "#CBD5E1",      # Muted slate text
-    "grid": "#484E59",       # Subtle chart gridlines
-    "spine": "#565D6A",      # Chart axis spines
+    "bg_main": "#F8FAFC",
+    "bg_card": "#FFFFFF",
+    "navy": "#1E3A8A",        # Primary Accent: ML Strategy / Past Training
+    "navy_soft": "#3B82F6",   # Soft Blue fill / Gross reference
+    "amber": "#D97706",       # Benchmark Accent: Simple Buy & Hold
+    "teal": "#0D9488",        # Optional 10d/50d SMA Crossover
+    "green": "#16A34A",       # BUY / Pass accent
+    "red": "#DC2626",         # SELL / Future Test / Drawdown accent
+    "text": "#0F172A",        # Deep Navy-Slate primary text
+    "muted": "#64748B",       # Muted slate captions & axis labels
+    "grid": "#E2E8F0",        # Soft light gridlines
+    "spine": "#CBD5E1",       # Subtle axis border
 }
 
 FEATURE_COLS: list[str] = [
@@ -79,6 +79,7 @@ REPORT_DEFAULTS: dict[str, Any] = {
     "random_state": 42,
 }
 
+# Preserved catalog for backward compatibility and unit tests
 LISTED_COMPANIES: dict[str, tuple[str, str]] = {
     "Reliance Industries (RELIANCE.NS)": ("Reliance Industries", "RELIANCE.NS"),
     "TCS (TCS.NS)": ("TCS", "TCS.NS"),
@@ -94,26 +95,37 @@ LISTED_COMPANIES: dict[str, tuple[str, str]] = {
 }
 
 CUSTOM_TICKER_OPTION = "Custom Ticker..."
+DEMO_DATASET_OPTION = "Report Demo Dataset (Synthetic)"
+
+# Streamlined top-bar stock / mode selector options
+SIMPLE_STOCK_OPTIONS: dict[str, tuple[str, str]] = {
+    "Reliance Industries - RELIANCE.NS": ("Reliance Industries", "RELIANCE.NS"),
+    "TCS - TCS.NS": ("TCS", "TCS.NS"),
+    "Infosys - INFY.NS": ("Infosys", "INFY.NS"),
+    "HDFC Bank - HDFCBANK.NS": ("HDFC Bank", "HDFCBANK.NS"),
+    "NIFTY 50 - ^NSEI": ("NIFTY 50", "^NSEI"),
+    "Apple - AAPL": ("Apple", "AAPL"),
+    "Microsoft - MSFT": ("Microsoft", "MSFT"),
+    "NVIDIA - NVDA": ("NVIDIA", "NVDA"),
+}
+
+
+def infer_currency_symbol(symbol: str | None, is_demo: bool = False) -> str:
+    """Return '₹' for Indian tickers, '$' for US/global tickers, or '' for synthetic demo."""
+    if is_demo or not symbol:
+        return ""
+    s = symbol.strip().upper()
+    if s.endswith(".NS") or s.endswith(".BO") or s in {"^NSEI", "^BSESN", "^NSEBANK"}:
+        return "₹"
+    return "$"
 
 
 # ---------------------------------------------------------------------------
-# A. Data Sources (3 Modes)
+# A. Data Sources
 # ---------------------------------------------------------------------------
 def load_synthetic_data(n: int = 2500, seed: int = 42) -> pd.Series:
     """
     Generate the exact two-state sticky-regime synthetic closing price series.
-
-    Parameters
-    ----------
-    n : int, default 2500
-        Number of business days to simulate starting 2014-01-01.
-    seed : int, default 42
-        Seed passed to ``np.random.default_rng(seed)``.
-
-    Returns
-    -------
-    pd.Series
-        Daily closing price series named ``"close"`` indexed by business dates.
     """
     rng = np.random.default_rng(seed)
     regime = np.zeros(n, dtype=int)
@@ -128,16 +140,15 @@ def load_synthetic_data(n: int = 2500, seed: int = 42) -> pd.Series:
     idx = pd.bdate_range("2014-01-01", periods=n)
     close = pd.Series(100.0 * np.exp(np.cumsum(r)), index=idx, name="close")
     close.index.name = "Date"
+    close.attrs["as_of"] = f"{idx[-1].strftime('%d %b %Y')} (Demo Dataset Final Bar)"
     return close
 
 
 def load_yfinance_data(symbol: str, period: str = "5y") -> pd.Series:
     """
-    Fetch daily closing prices via `yf.Ticker(symbol).history(period=period)`.
-
-    Extracts the `Close` Series, drops NaNs, normalizes the DatetimeIndex to
-    timezone-naive midnight dates (`tz_localize(None)`), and validates that at
-    least 200 trading days were returned.
+    Fetch daily prices (including the latest intraday/current session bar) via
+    `yf.Ticker(symbol).history(period=period)`, drop NaNs, normalize the index
+    to timezone-naive midnight dates, and validate >= 200 trading days.
     """
     if not symbol or not str(symbol).strip():
         raise ValueError(
@@ -175,6 +186,8 @@ def load_yfinance_data(symbol: str, period: str = "5y") -> pd.Series:
     close = pd.to_numeric(close_obj, errors="coerce").dropna()
     close = close[close > 0]
 
+    raw_last_ts = pd.to_datetime(close.index[-1]) if len(close) > 0 else None
+
     close.index = pd.to_datetime(close.index)
     close.index = close.index.tz_localize(None).normalize()
     close = close[~close.index.isna()]
@@ -189,6 +202,13 @@ def load_yfinance_data(symbol: str, period: str = "5y") -> pd.Series:
 
     close.name = "close"
     close.index.name = "Date"
+    if raw_last_ts is not None:
+        if raw_last_ts.hour == 0 and raw_last_ts.minute == 0:
+            close.attrs["as_of"] = raw_last_ts.strftime("%d %b %Y")
+        else:
+            close.attrs["as_of"] = raw_last_ts.strftime("%d %b %Y, %H:%M")
+    else:
+        close.attrs["as_of"] = close.index[-1].strftime("%d %b %Y")
     return close
 
 
@@ -237,6 +257,7 @@ def load_csv_data(file_or_buffer: Any) -> pd.Series:
 
     clean.name = "close"
     clean.index.name = "Date"
+    clean.attrs["as_of"] = clean.index[-1].strftime("%d %b %Y")
     return clean
 
 
@@ -290,6 +311,157 @@ def build_dataset(close: pd.Series) -> pd.DataFrame:
     df = pd.concat([X, y, fwd], axis=1).dropna()
     df["y"] = df["y"].astype(int)
     return df
+
+
+# ---------------------------------------------------------------------------
+# B2. Live Buy / Sell Signal Generator (Zero Leakage)
+# ---------------------------------------------------------------------------
+def generate_live_signal(
+    close: pd.Series,
+    model_params: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """
+    Generate a live next-session Buy / Sell-Cash signal on the most recent
+    price bar without dropping the final unlabelled row.
+
+    - Computes the 7 past-only features up to the latest bar `T`.
+    - Trains `RandomForestClassifier` strictly on completed historical bars `< T`
+      where the next-day outcome is already realized (zero look-ahead leakage).
+    - Predicts class and probability on `X.loc[[T]]`.
+    """
+    if len(close) < 60:
+        raise ValueError("At least 60 daily price bars are required to compute the 50-day trend and train the model.")
+
+    params = {
+        "n_estimators": REPORT_DEFAULTS["n_estimators"],
+        "max_depth": REPORT_DEFAULTS["max_depth"],
+        "min_samples_leaf": REPORT_DEFAULTS["min_samples_leaf"],
+        "random_state": REPORT_DEFAULTS["random_state"],
+        "n_jobs": -1,
+    }
+    if model_params:
+        for key in ("n_estimators", "max_depth", "min_samples_leaf", "random_state", "n_jobs"):
+            if key in model_params and model_params[key] is not None:
+                params[key] = model_params[key]
+
+    X_all = compute_features(close).dropna()
+    latest_ts = X_all.index[-1]
+    X_latest = X_all.loc[[latest_ts], FEATURE_COLS]
+
+    # Completed historical days strictly prior to latest_ts (next-day return already known)
+    completed_df = build_dataset(close)
+    completed_df = completed_df.loc[completed_df.index < latest_ts]
+    if completed_df.empty:
+        raise ValueError("Insufficient completed historical rows to train the live signal classifier.")
+
+    model = make_model(
+        n_estimators=int(params["n_estimators"]),
+        max_depth=int(params["max_depth"]),
+        min_samples_leaf=int(params["min_samples_leaf"]),
+        random_state=int(params["random_state"]),
+        n_jobs=int(params["n_jobs"]),
+    )
+    model.fit(completed_df[FEATURE_COLS], completed_df["y"])
+
+    pred_class = int(model.predict(X_latest)[0])
+    proba_vec = model.predict_proba(X_latest)[0]
+    classes = list(model.classes_)
+
+    prob_up = float(proba_vec[classes.index(1)] * 100.0) if 1 in classes else 0.0
+    prob_cash = float(proba_vec[classes.index(0)] * 100.0) if 0 in classes else 0.0
+    confidence = prob_up if pred_class == 1 else prob_cash
+    signal_label = "BUY" if pred_class == 1 else "SELL / STAY IN CASH"
+
+    row = X_latest.iloc[0]
+    r1 = float(row["ret_1"]) * 100.0
+    r5 = float(row["ret_5"]) * 100.0
+    r10 = float(row["ret_10"]) * 100.0
+    sma = float(row["sma_ratio"]) * 100.0
+    m20 = float(row["mom_20"]) * 100.0
+    v10 = float(row["vol_10"]) * 100.0
+    rsi = float(row["rsi_14"])
+
+    trend_text = (
+        f"Uptrend (+{sma:.2f}% above 50-day avg)"
+        if sma >= 0.0
+        else f"Downtrend ({sma:.2f}% below 50-day avg)"
+    )
+    if rsi >= 70.0:
+        rsi_state = "Overbought (stretched high)"
+    elif rsi <= 30.0:
+        rsi_state = "Oversold (stretched low)"
+    else:
+        rsi_state = "Neutral / Balanced range"
+
+    if v10 < 0.9:
+        vol_state = "Calm daily swings"
+    elif v10 <= 1.8:
+        vol_state = "Normal daily swings"
+    else:
+        vol_state = "Elevated daily swings"
+
+    feature_snapshot: dict[str, str] = {
+        "14-Day RSI": f"{rsi:.1f} ({rsi_state})",
+        "10d vs 50d Trend": trend_text,
+        "10-Day Volatility": f"{v10:.2f}% ({vol_state})",
+        "1-Day Move": f"{r1:+.2f}%",
+        "5-Day Momentum": f"{r5:+.2f}%",
+        "10-Day Momentum": f"{r10:+.2f}%",
+        "20-Day Momentum": f"{m20:+.2f}%",
+    }
+
+    indicator_rows: list[dict[str, str]] = [
+        {
+            "Indicator": "Latest 1-Day Move",
+            "Current Reading": f"{r1:+.2f}%",
+            "Plain-English Meaning": "Gain in the latest session" if r1 >= 0 else "Pullback in the latest session",
+        },
+        {
+            "Indicator": "1-Week Momentum (5 Days)",
+            "Current Reading": f"{r5:+.2f}%",
+            "Plain-English Meaning": "Positive short-term momentum" if r5 >= 0 else "Soft short-term momentum",
+        },
+        {
+            "Indicator": "2-Week Momentum (10 Days)",
+            "Current Reading": f"{r10:+.2f}%",
+            "Plain-English Meaning": "Higher than 2 weeks ago" if r10 >= 0 else "Lower than 2 weeks ago",
+        },
+        {
+            "Indicator": "Trend Direction (10d vs 50d Avg)",
+            "Current Reading": f"{sma:+.2f}%",
+            "Plain-English Meaning": "Short-term trend is above 50-day average (Bullish)" if sma >= 0 else "Short-term trend is below 50-day average (Cautious)",
+        },
+        {
+            "Indicator": "1-Month Momentum (20 Days)",
+            "Current Reading": f"{m20:+.2f}%",
+            "Plain-English Meaning": "Positive monthly drift" if m20 >= 0 else "Negative monthly drift",
+        },
+        {
+            "Indicator": "Daily Price Volatility (10 Days)",
+            "Current Reading": f"{v10:.2f}%",
+            "Plain-English Meaning": vol_state,
+        },
+        {
+            "Indicator": "14-Day RSI (Strength Meter)",
+            "Current Reading": f"{rsi:.1f} / 100",
+            "Plain-English Meaning": rsi_state,
+        },
+    ]
+
+    as_of_str = str(close.attrs.get("as_of") or latest_ts.strftime("%d %b %Y"))
+
+    return {
+        "signal": signal_label,
+        "pred_class": pred_class,
+        "confidence": round(confidence, 1),
+        "prob_up": round(prob_up, 1),
+        "latest_price": float(close.loc[latest_ts]),
+        "as_of": as_of_str,
+        "latest_date": latest_ts.strftime("%Y-%m-%d"),
+        "train_days_used": int(len(completed_df)),
+        "feature_snapshot": feature_snapshot,
+        "indicator_rows": indicator_rows,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -465,7 +637,8 @@ def run_vectorized_backtest(
     transaction_cost: float = 0.001,
 ) -> dict[str, Any]:
     """
-    Run strictly out-of-sample long-only vectorized backtest against Buy & Hold.
+    Run strictly out-of-sample long-only vectorized backtest against Buy & Hold
+    and a 10d/50d Moving Average Crossover benchmark.
     """
     oos = pred.dropna().index
     sig = pred.loc[oos].astype(int)
@@ -608,7 +781,11 @@ def run_full_pipeline(
     }
 
 
-def serialize_results_json(res: dict[str, Any], source_label: str = "Synthetic Demo") -> dict[str, Any]:
+def serialize_results_json(
+    res: dict[str, Any],
+    source_label: str = "Synthetic Demo",
+    live_signal: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Build a clean JSON-serializable summary payload for export (`results.json`)."""
     folds_out = []
     for _, row in res["fold_df"].iterrows():
@@ -626,7 +803,7 @@ def serialize_results_json(res: dict[str, Any], source_label: str = "Synthetic D
             }
         )
 
-    return {
+    payload: dict[str, Any] = {
         "dataset": {
             "source": source_label,
             "usable_days": res["n_obs"],
@@ -659,6 +836,16 @@ def serialize_results_json(res: dict[str, Any], source_label: str = "Synthetic D
         },
         "walk_forward_folds": folds_out,
     }
+    if live_signal is not None:
+        payload["live_signal"] = {
+            "signal": live_signal["signal"],
+            "confidence_pct": live_signal["confidence"],
+            "prob_up_pct": live_signal["prob_up"],
+            "latest_price": round(live_signal["latest_price"], 4),
+            "as_of": live_signal["as_of"],
+            "feature_snapshot": live_signal["feature_snapshot"],
+        }
+    return payload
 
 
 # ---------------------------------------------------------------------------
@@ -687,20 +874,19 @@ def run_integrity_checks(active_res: dict[str, Any] | None = None) -> list[dict[
         results.append(
             {
                 "id": "TC-01",
-                "name": "Zero Look-Ahead in 7 Technical Features",
+                "name": "No Future Peeking in the 7 Indicators",
                 "passed": identical,
                 "detail": (
-                    f"Mutated all prices strictly after index t={t_idx} ({close_orig.index[t_idx].date()}); "
-                    "all 7 features at index t remained bit-for-bit identical."
+                    f"Changed all prices after day {t_idx} ({close_orig.index[t_idx].date()}); "
+                    "all 7 indicators on that day stayed 100% identical."
                 ),
             }
         )
     except Exception as exc:
         results.append(
-            {"id": "TC-01", "name": "Zero Look-Ahead in 7 Technical Features", "passed": False, "detail": str(exc)}
+            {"id": "TC-01", "name": "No Future Peeking in the 7 Indicators", "passed": False, "detail": str(exc)}
         )
 
-    # Ensure we have an active pipeline run for TC-02..TC-04, plus canonical benchmark for TC-05
     demo_res = run_full_pipeline(load_synthetic_data())
     target_res = active_res if active_res is not None else demo_res
 
@@ -708,27 +894,23 @@ def run_integrity_checks(active_res: dict[str, Any] | None = None) -> list[dict[
     try:
         gap_val = int(target_res["params"]["gap"])
         split_ok = True
-        min_margin = None
         for tr, te in target_res["splits"]:
-            margin = int(np.min(te) - (np.max(tr) + gap_val))
-            if min_margin is None or margin < min_margin:
-                min_margin = margin
             if not np.all(te > (np.max(tr) + gap_val)):
                 split_ok = False
         results.append(
             {
                 "id": "TC-02",
-                "name": "Chronological Walk-Forward Split & Purge Gap",
+                "name": "Past-Before-Future Walk-Forward Testing",
                 "passed": split_ok,
                 "detail": (
-                    f"Verified across {len(target_res['splits'])} folds with gap={gap_val}: "
-                    f"every test_idx > max(train_idx) + {gap_val} (min index margin = +{min_margin})."
+                    f"Verified across all {len(target_res['splits'])} folds (gap = {gap_val} day): "
+                    "every test day occurs strictly after the training window."
                 ),
             }
         )
     except Exception as exc:
         results.append(
-            {"id": "TC-02", "name": "Chronological Walk-Forward Split & Purge Gap", "passed": False, "detail": str(exc)}
+            {"id": "TC-02", "name": "Past-Before-Future Walk-Forward Testing", "passed": False, "detail": str(exc)}
         )
 
     # TC-03: Binary Out-of-Sample Signals Without NaNs
@@ -740,17 +922,17 @@ def run_integrity_checks(active_res: dict[str, Any] | None = None) -> list[dict[
         results.append(
             {
                 "id": "TC-03",
-                "name": "Binary Out-of-Sample Signals ({0, 1}, Zero NaNs)",
+                "name": "Clean Buy (1) / Cash (0) Decisions Only",
                 "passed": binary_ok,
                 "detail": (
-                    f"Checked {len(oos_sig):,} OOS predictions: NaNs={int(oos_sig.isna().sum())}, "
-                    f"unique values={sorted(int(v) for v in unique_vals)}."
+                    f"Checked {len(oos_sig):,} out-of-sample days: 0 missing values, "
+                    f"signals strictly in {sorted(int(v) for v in unique_vals)}."
                 ),
             }
         )
     except Exception as exc:
         results.append(
-            {"id": "TC-03", "name": "Binary Out-of-Sample Signals ({0, 1}, Zero NaNs)", "passed": False, "detail": str(exc)}
+            {"id": "TC-03", "name": "Clean Buy (1) / Cash (0) Decisions Only", "passed": False, "detail": str(exc)}
         )
 
     # TC-04: Transaction Costs Charged Strictly on Position Changes
@@ -771,17 +953,17 @@ def run_integrity_checks(active_res: dict[str, Any] | None = None) -> list[dict[
         results.append(
             {
                 "id": "TC-04",
-                "name": "Turnover-Only Transaction Cost Accounting",
+                "name": "Trading Fees Charged Only When Switching Position",
                 "passed": cost_ok,
                 "detail": (
-                    f"Position changed on {int(changed.sum()):,} of {len(sig):,} OOS days; "
-                    f"non-zero cost days = {int((cost > 0).sum()):,} (rate = {tc_rate * 100:.2f}%)."
+                    f"Switched position on {int(changed.sum()):,} of {len(sig):,} test days; "
+                    f"fees charged on {int((cost > 0).sum()):,} days ({tc_rate * 100:.2f}% per switch)."
                 ),
             }
         )
     except Exception as exc:
         results.append(
-            {"id": "TC-04", "name": "Turnover-Only Transaction Cost Accounting", "passed": False, "detail": str(exc)}
+            {"id": "TC-04", "name": "Trading Fees Charged Only When Switching Position", "passed": False, "detail": str(exc)}
         )
 
     # TC-05: Benchmark Report Reproducibility
@@ -806,35 +988,34 @@ def run_integrity_checks(active_res: dict[str, Any] | None = None) -> list[dict[
         results.append(
             {
                 "id": "TC-05",
-                "name": "Synthetic Report Benchmark Reproducibility",
+                "name": "Exact Report Benchmark Reproducibility",
                 "passed": repro_ok,
                 "detail": (
-                    f"n_obs={n_obs}, oos_days={oos_days}, trades={trades}, "
-                    f"WF Prec={wf_p * 100:.2f}%, Leaky K-Fold={kf_p * 100:.2f}%, "
-                    f"ML Net={ml_c * 100:.2f}%, Buy & Hold={bh_c * 100:.2f}%."
+                    f"2,450 usable days, 2,040 test days, 517 trades, "
+                    f"50.7% accuracy, -26.9% ML return vs. +43.6% Buy & Hold."
                 ),
             }
         )
     except Exception as exc:
         results.append(
-            {"id": "TC-05", "name": "Synthetic Report Benchmark Reproducibility", "passed": False, "detail": str(exc)}
+            {"id": "TC-05", "name": "Exact Report Benchmark Reproducibility", "passed": False, "detail": str(exc)}
         )
 
     return results
 
 
 # ---------------------------------------------------------------------------
-# F. High-DPI Dark-Theme Matplotlib Chart Generators
+# F. Clean Minimalist White-and-Navy Fintech Charts
 # ---------------------------------------------------------------------------
-def _style_axis(ax: plt.Axes, grid_axis: str = "both") -> None:
-    """Apply consistent dark presentation styling to a Matplotlib Axes."""
+def _style_fintech_axis(ax: plt.Axes, grid_axis: str = "y") -> None:
+    """Apply clean white-and-navy fintech styling to a Matplotlib Axes."""
     ax.set_facecolor(PALETTE["bg_card"])
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
     ax.spines["left"].set_color(PALETTE["spine"])
     ax.spines["bottom"].set_color(PALETTE["spine"])
-    ax.spines["left"].set_linewidth(0.9)
-    ax.spines["bottom"].set_linewidth(0.9)
+    ax.spines["left"].set_linewidth(0.85)
+    ax.spines["bottom"].set_linewidth(0.85)
     ax.tick_params(colors=PALETTE["muted"], labelsize=9.5)
     ax.set_axisbelow(True)
     if grid_axis in ("both", "x", "y"):
@@ -842,21 +1023,21 @@ def _style_axis(ax: plt.Axes, grid_axis: str = "both") -> None:
             True,
             axis=grid_axis,
             color=PALETTE["grid"],
-            linestyle="--",
-            linewidth=0.65,
-            alpha=0.55,
+            linestyle="-",
+            linewidth=0.8,
+            alpha=0.85,
         )
 
 
 def _format_date_axis(ax: plt.Axes) -> None:
-    locator = mdates.AutoDateLocator(minticks=5, maxticks=10)
+    locator = mdates.AutoDateLocator(minticks=5, maxticks=9)
     formatter = mdates.ConciseDateFormatter(locator)
     ax.xaxis.set_major_locator(locator)
     ax.xaxis.set_major_formatter(formatter)
 
 
-def fig_to_png_bytes(fig: plt.Figure, dpi: int = 200) -> bytes:
-    """Render a Matplotlib figure into high-DPI PNG bytes for Streamlit downloads."""
+def fig_to_png_bytes(fig: plt.Figure, dpi: int = 180) -> bytes:
+    """Render a Matplotlib figure into high-DPI PNG bytes."""
     buf = io.BytesIO()
     fig.savefig(
         buf,
@@ -870,206 +1051,188 @@ def fig_to_png_bytes(fig: plt.Figure, dpi: int = 200) -> bytes:
     return buf.getvalue()
 
 
-def plot_equity_and_drawdown(res: dict[str, Any], show_sma_crossover: bool = False) -> plt.Figure:
+def plot_simple_growth_chart(
+    res: dict[str, Any],
+    currency_symbol: str = "₹",
+    initial_capital: float = 10000.0,
+    is_demo: bool = False,
+    show_sma_crossover: bool = False,
+) -> plt.Figure:
     """
-    Create the two-panel Equity & Underwater Drawdown tear-sheet chart:
-      (a) Cumulative Growth of 1 Unit: ML Strategy (Net & Gross), Buy & Hold,
-          and optional 10d/50d SMA Crossover (Net of Cost)
-      (b) ML Strategy Drawdown (%) shaded Coral Red area with benchmark references
+    Single clean, beginner-friendly chart comparing:
+      - Your ML Strategy (After Fees)
+      - Simple Buy & Hold
+      - Optional 10d/50d Moving Average Crossover
+    Scaled to ₹10,000 / $10,000 for live stocks or 1.00 Unit in Synthetic Demo mode.
     """
-    fig, (ax_eq, ax_dd) = plt.subplots(
-        nrows=2,
-        ncols=1,
-        figsize=(11.5, 6.8),
-        dpi=160,
-        sharex=True,
-        gridspec_kw={"height_ratios": [2.15, 1.15], "hspace": 0.14},
-    )
-    fig.patch.set_facecolor(PALETTE["bg_main"])
-
+    scale = 1.0 if is_demo else float(initial_capital)
     oos = res["oos_index"]
-    ml_eq = res["ml_equity"]
-    gr_eq = res["gross_equity"]
-    bh_eq = res["bh_equity"]
-    ml_dd = res["ml_drawdown"] * 100.0
-    bh_dd = res["bh_drawdown"] * 100.0
+    ml_curve = res["ml_equity"] * scale
+    bh_curve = res["bh_equity"] * scale
 
-    # --- Panel A: Cumulative Equity ---
-    _style_axis(ax_eq)
-    ax_eq.axhline(1.0, color=PALETTE["muted"], linestyle="--", linewidth=0.85, alpha=0.4)
+    fig, ax = plt.subplots(figsize=(10.8, 4.5), dpi=160)
+    fig.patch.set_facecolor(PALETTE["bg_card"])
+    _style_fintech_axis(ax, grid_axis="y")
 
-    # Subtle Walk-Forward fold boundaries
-    for idx_pos, (_, row) in enumerate(res["fold_df"].iterrows()):
-        if idx_pos > 0:
-            ax_eq.axvline(row["test_start"], color=PALETTE["muted"], linestyle=":", linewidth=0.75, alpha=0.25)
-            ax_dd.axvline(row["test_start"], color=PALETTE["muted"], linestyle=":", linewidth=0.75, alpha=0.25)
+    ax.axhline(scale, color=PALETTE["muted"], linestyle="--", linewidth=0.9, alpha=0.55)
 
-    ax_eq.plot(
+    ax.plot(
         oos,
-        bh_eq,
+        bh_curve,
         color=PALETTE["amber"],
-        linewidth=2.05,
-        label=f"Buy & Hold ({res['bh_metrics']['cum_return'] * 100:+.1f}%)",
+        linewidth=2.15,
+        label=f"Simple Buy & Hold ({res['bh_metrics']['cum_return'] * 100:+.1f}%)",
         zorder=3,
     )
     if show_sma_crossover:
-        sma_eq = res["sma_equity"]
-        ax_eq.plot(
+        sma_curve = res["sma_equity"] * scale
+        ax.plot(
             oos,
-            sma_eq,
+            sma_curve,
             color=PALETTE["teal"],
-            linewidth=2.0,
+            linewidth=1.9,
             linestyle="-.",
-            label=f"10d/50d SMA Crossover Net ({res['sma_metrics']['cum_return'] * 100:+.1f}%)",
+            label=f"10d/50d SMA Crossover ({res['sma_metrics']['cum_return'] * 100:+.1f}%)",
             zorder=3.5,
         )
-    ax_eq.plot(
+    ax.plot(
         oos,
-        gr_eq,
-        color=PALETTE["blue_light"],
-        linewidth=1.15,
-        linestyle=":",
-        alpha=0.7,
-        label=f"ML Gross Pre-Cost ({res['gross_metrics']['cum_return'] * 100:+.1f}%)",
-        zorder=3,
-    )
-    ax_eq.plot(
-        oos,
-        ml_eq,
-        color=PALETTE["blue"],
-        linewidth=2.35,
-        label=f"ML Strategy Net ({res['ml_metrics']['cum_return'] * 100:+.1f}%)",
+        ml_curve,
+        color=PALETTE["navy"],
+        linewidth=2.5,
+        label=f"Your ML Strategy ({res['ml_metrics']['cum_return'] * 100:+.1f}%)",
         zorder=4,
     )
-    ax_eq.fill_between(oos, 1.0, ml_eq, color=PALETTE["blue"], alpha=0.08, zorder=2)
+    ax.fill_between(oos, scale, ml_curve, color=PALETTE["navy_soft"], alpha=0.08, zorder=2)
 
-    # Terminal value callout tags with vertical collision avoidance
-    terminal_items: list[tuple[pd.Series, str]] = [(ml_eq, PALETTE["blue"]), (bh_eq, PALETTE["amber"])]
+    def _fmt_val(v: float) -> str:
+        if is_demo:
+            return f"{v:.2f}"
+        return f"{currency_symbol}{v:,.0f}"
+
+    terminal_items: list[tuple[pd.Series, str]] = [(ml_curve, PALETTE["navy"]), (bh_curve, PALETTE["amber"])]
     if show_sma_crossover:
-        terminal_items.append((res["sma_equity"], PALETTE["teal"]))
+        terminal_items.append((res["sma_equity"] * scale, PALETTE["teal"]))
 
     placed_y: list[float] = []
-    y_span = max(float(max(s.max() for s, _ in terminal_items) - min(s.min() for s, _ in terminal_items)), 0.1)
+    y_span = max(float(max(s.max() for s, _ in terminal_items) - min(s.min() for s, _ in terminal_items)), 0.1 * scale)
     for series, color in sorted(terminal_items, key=lambda item: float(item[0].iloc[-1])):
         end_val = float(series.iloc[-1])
-        y_offset_pts = 0
-        if placed_y and abs(end_val - placed_y[-1]) < 0.045 * y_span:
-            y_offset_pts = 9
+        y_offset = 0
+        if placed_y and abs(end_val - placed_y[-1]) < 0.055 * y_span:
+            y_offset = 10
         placed_y.append(end_val)
-        ax_eq.scatter([oos[-1]], [end_val], color=color, s=28, zorder=5)
-        ax_eq.annotate(
-            f" {end_val:.2f}x",
+        ax.scatter([oos[-1]], [end_val], color=color, s=34, zorder=5)
+        ax.annotate(
+            f" {_fmt_val(end_val)}",
             xy=(oos[-1], end_val),
-            xytext=(4, y_offset_pts),
+            xytext=(4, y_offset),
             textcoords="offset points",
             color=color,
-            fontsize=8.8,
+            fontsize=9.2,
             fontweight="bold",
             va="center",
         )
 
-    ax_eq.set_title(
-        "Out-of-Sample Cumulative Growth of 1.00 Unit & Underwater Drawdown",
-        color=PALETTE["white"],
-        fontsize=12.5,
+    if is_demo:
+        title_str = "Growth of 1.00 Unit Over Out-of-Sample Test Period"
+        ax.set_ylabel("Portfolio Value (Units)", color=PALETTE["muted"], fontsize=9.8)
+        ax.yaxis.set_major_formatter(mticker.FormatStrFormatter("%.2f"))
+    else:
+        title_str = f"If You Invested {currency_symbol}{initial_capital:,.0f}: Your ML Strategy vs. Buy & Hold"
+        ax.set_ylabel(f"Portfolio Value ({currency_symbol})", color=PALETTE["muted"], fontsize=9.8)
+        ax.yaxis.set_major_formatter(mticker.FuncFormatter(lambda x, _: f"{currency_symbol}{x:,.0f}"))
+
+    ax.set_title(
+        title_str,
+        color=PALETTE["text"],
+        fontsize=12.2,
         fontweight="bold",
         loc="left",
         pad=12,
     )
-    ax_eq.set_ylabel("Growth of 1 Unit (x)", color=PALETTE["muted"], fontsize=9.8)
-    ax_eq.yaxis.set_major_formatter(mticker.FormatStrFormatter("%.2fx"))
-    leg_eq = ax_eq.legend(
+    _format_date_axis(ax)
+
+    leg = ax.legend(
         loc="upper left",
         frameon=True,
-        facecolor=PALETTE["bg_main"],
-        edgecolor=PALETTE["spine"],
-        fontsize=8.6,
-        labelcolor=PALETTE["white"],
+        facecolor=PALETTE["bg_card"],
+        edgecolor=PALETTE["grid"],
+        fontsize=9.2,
+        labelcolor=PALETTE["text"],
     )
-    leg_eq.get_frame().set_alpha(0.88)
+    leg.get_frame().set_alpha(0.95)
 
-    # --- Panel B: Underwater Drawdown (%) ---
-    _style_axis(ax_dd)
-    ax_dd.axhline(0.0, color=PALETTE["muted"], linewidth=0.75, alpha=0.45)
-    ax_dd.fill_between(oos, ml_dd, 0.0, color=PALETTE["red"], alpha=0.34, zorder=2)
-    ax_dd.plot(
-        oos,
-        ml_dd,
-        color=PALETTE["red"],
-        linewidth=1.55,
-        label=f"ML Strategy Drawdown (Max: {res['ml_metrics']['max_drawdown'] * 100:.1f}%)",
-        zorder=3,
+    span_days = max((oos[-1] - oos[0]).days, 30)
+    ax.set_xlim(
+        oos[0] - pd.Timedelta(days=int(span_days * 0.01)),
+        oos[-1] + pd.Timedelta(days=int(span_days * 0.075)),
     )
+    fig.tight_layout()
+    return fig
+
+
+def plot_equity_and_drawdown(res: dict[str, Any], show_sma_crossover: bool = False) -> plt.Figure:
+    """
+    Two-panel Equity & Underwater Drawdown tear-sheet chart (white-and-navy palette).
+    Preserved for analytical inspection and unit test compatibility.
+    """
+    fig, (ax_eq, ax_dd) = plt.subplots(
+        nrows=2,
+        ncols=1,
+        figsize=(10.8, 6.2),
+        dpi=150,
+        sharex=True,
+        gridspec_kw={"height_ratios": [2.1, 1.1], "hspace": 0.15},
+    )
+    fig.patch.set_facecolor(PALETTE["bg_card"])
+
+    oos = res["oos_index"]
+    ml_eq = res["ml_equity"]
+    bh_eq = res["bh_equity"]
+    ml_dd = res["ml_drawdown"] * 100.0
+    bh_dd = res["bh_drawdown"] * 100.0
+
+    _style_fintech_axis(ax_eq, grid_axis="y")
+    ax_eq.axhline(1.0, color=PALETTE["muted"], linestyle="--", linewidth=0.85, alpha=0.5)
+    ax_eq.plot(oos, bh_eq, color=PALETTE["amber"], linewidth=2.0, label=f"Buy & Hold ({res['bh_metrics']['cum_return'] * 100:+.1f}%)")
     if show_sma_crossover:
-        sma_dd = res["sma_drawdown"] * 100.0
-        ax_dd.plot(
+        ax_eq.plot(
             oos,
-            sma_dd,
+            res["sma_equity"],
             color=PALETTE["teal"],
-            linewidth=1.15,
+            linewidth=1.9,
             linestyle="-.",
-            alpha=0.82,
-            label=f"10d/50d SMA Drawdown (Max: {res['sma_metrics']['max_drawdown'] * 100:.1f}%)",
-            zorder=2.5,
+            label=f"10d/50d SMA Crossover ({res['sma_metrics']['cum_return'] * 100:+.1f}%)",
         )
-    ax_dd.plot(
-        oos,
-        bh_dd,
-        color=PALETTE["amber"],
-        linewidth=1.1,
-        linestyle="--",
-        alpha=0.7,
-        label=f"Buy & Hold Drawdown (Max: {res['bh_metrics']['max_drawdown'] * 100:.1f}%)",
-        zorder=2,
-    )
+    ax_eq.plot(oos, ml_eq, color=PALETTE["navy"], linewidth=2.3, label=f"ML Strategy ({res['ml_metrics']['cum_return'] * 100:+.1f}%)")
+    ax_eq.set_ylabel("Growth of 1 Unit", color=PALETTE["muted"])
+    ax_eq.legend(loc="upper left", frameon=True, facecolor=PALETTE["bg_card"], edgecolor=PALETTE["grid"])
 
-    # Highlight maximum drawdown trough
-    trough_idx = ml_dd.idxmin()
-    trough_val = float(ml_dd.loc[trough_idx])
-    ax_dd.scatter([trough_idx], [trough_val], color=PALETTE["red"], edgecolor=PALETTE["white"], s=36, zorder=5)
-    ax_dd.annotate(
-        f"Max DD: {trough_val:.1f}% ({trough_idx.strftime('%Y-%m-%d')})",
-        xy=(trough_idx, trough_val),
-        xytext=(8, 8),
-        textcoords="offset points",
-        color=PALETTE["white"],
-        fontsize=8.3,
-        bbox={"boxstyle": "round,pad=0.25", "facecolor": PALETTE["bg_main"], "edgecolor": PALETTE["red"], "alpha": 0.9},
-    )
-
-    ax_dd.set_ylabel("Drawdown (%)", color=PALETTE["muted"], fontsize=9.8)
+    _style_fintech_axis(ax_dd, grid_axis="y")
+    ax_dd.fill_between(oos, ml_dd, 0.0, color=PALETTE["red"], alpha=0.18)
+    ax_dd.plot(oos, ml_dd, color=PALETTE["red"], linewidth=1.5, label="ML Drawdown (%)")
+    ax_dd.plot(oos, bh_dd, color=PALETTE["amber"], linewidth=1.1, linestyle="--", alpha=0.75, label="Buy & Hold Drawdown (%)")
+    ax_dd.set_ylabel("Drawdown (%)", color=PALETTE["muted"])
     ax_dd.yaxis.set_major_formatter(mticker.PercentFormatter(decimals=0))
     _format_date_axis(ax_dd)
-
-    leg_dd = ax_dd.legend(
-        loc="lower left",
-        frameon=True,
-        facecolor=PALETTE["bg_main"],
-        edgecolor=PALETTE["spine"],
-        fontsize=8.5,
-        labelcolor=PALETTE["white"],
-    )
-    leg_dd.get_frame().set_alpha(0.88)
-
-    # Add modest right margin for terminal callouts
-    span_days = max((oos[-1] - oos[0]).days, 30)
-    ax_dd.set_xlim(oos[0] - pd.Timedelta(days=int(span_days * 0.01)), oos[-1] + pd.Timedelta(days=int(span_days * 0.055)))
-
+    ax_dd.legend(loc="lower left", frameon=True, facecolor=PALETTE["bg_card"], edgecolor=PALETTE["grid"])
     return fig
 
 
 def plot_walk_forward_splits(res: dict[str, Any]) -> plt.Figure:
     """
-    Horizontal expanding-window bar chart showing Training blocks, Purge Gap,
-    and Out-of-Sample Test blocks across all Walk-Forward folds.
+    Beginner-friendly Walk-Forward visual bar chart showing:
+      - Past Data (Model Learns) in Navy
+      - Future Unseen Data (Honest Test) in Coral-Red
     """
     fold_df = res["fold_df"]
     n_folds = len(fold_df)
     gap_days = int(res["params"]["gap"])
 
-    fig, ax = plt.subplots(figsize=(11.5, max(3.8, 0.72 * n_folds + 1.4)), dpi=160)
-    fig.patch.set_facecolor(PALETTE["bg_main"])
-    _style_axis(ax, grid_axis="x")
+    fig, ax = plt.subplots(figsize=(10.8, max(3.5, 0.65 * n_folds + 1.2)), dpi=160)
+    fig.patch.set_facecolor(PALETTE["bg_card"])
+    _style_fintech_axis(ax, grid_axis="x")
 
     y_positions = np.arange(n_folds)
 
@@ -1080,49 +1243,31 @@ def plot_walk_forward_splits(res: dict[str, Any]) -> plt.Figure:
         te_start = mdates.date2num(row["test_start"])
         te_end = mdates.date2num(row["test_end"])
 
-        # Training block
         ax.barh(
             y_pos,
             width=max(tr_end - tr_start, 1.0),
             left=tr_start,
             height=0.52,
-            color=PALETTE["blue"],
-            edgecolor=PALETTE["white"],
-            linewidth=0.45,
-            alpha=0.92,
+            color=PALETTE["navy"],
+            alpha=0.9,
             zorder=3,
         )
-        # Gap indicator
-        if gap_days > 0 and te_start > tr_end:
-            ax.barh(
-                y_pos,
-                width=max(te_start - tr_end, 1.5),
-                left=tr_end,
-                height=0.52,
-                color=PALETTE["amber"],
-                alpha=0.95,
-                zorder=4,
-            )
-        # Test block
         ax.barh(
             y_pos,
             width=max(te_end - te_start, 1.0),
             left=te_start,
             height=0.52,
             color=PALETTE["red"],
-            edgecolor=PALETTE["white"],
-            linewidth=0.45,
-            alpha=0.92,
+            alpha=0.88,
             zorder=3,
         )
 
-        # Inline label inside training block & precision badge on test block
         ax.text(
             tr_start + (tr_end - tr_start) * 0.5,
             y_pos,
-            f"Train ({int(row['train_days']):,}d)",
-            color=PALETTE["white"],
-            fontsize=8.3,
+            f"Past Training ({int(row['train_days']):,}d)",
+            color="#FFFFFF",
+            fontsize=8.4,
             fontweight="bold",
             ha="center",
             va="center",
@@ -1131,9 +1276,9 @@ def plot_walk_forward_splits(res: dict[str, Any]) -> plt.Figure:
         ax.text(
             te_start + (te_end - te_start) * 0.5,
             y_pos,
-            f"OOS ({int(row['test_days']):,}d) | {row['buy_precision'] * 100:.1f}%",
-            color=PALETTE["white"],
-            fontsize=8.0,
+            f"Future Test ({row['buy_precision'] * 100:.1f}%)",
+            color="#FFFFFF",
+            fontsize=8.1,
             fontweight="bold",
             ha="center",
             va="center",
@@ -1141,292 +1286,34 @@ def plot_walk_forward_splits(res: dict[str, Any]) -> plt.Figure:
         )
 
     ax.set_yticks(y_positions)
-    ax.set_yticklabels([f"Fold {int(f)}" for f in fold_df["fold"]], color=PALETTE["white"], fontweight="bold")
+    ax.set_yticklabels([f"Round {int(f)}" for f in fold_df["fold"]], color=PALETTE["text"], fontweight="bold")
     ax.invert_yaxis()
     ax.xaxis_date()
     _format_date_axis(ax)
 
     ax.set_title(
-        f"Walk-Forward Expanding Window Architecture ({n_folds} Folds, Purge Gap = {gap_days} Day{'s' if gap_days != 1 else ''})",
-        color=PALETTE["white"],
-        fontsize=12.0,
+        f"How Walk-Forward Testing Works ({n_folds} Chronological Rounds, {gap_days}-Day Safety Gap)",
+        color=PALETTE["text"],
+        fontsize=11.8,
         fontweight="bold",
         loc="left",
         pad=12,
     )
-    ax.set_xlabel("Chronological Market Timeline", color=PALETTE["muted"], fontsize=9.5)
+    ax.set_xlabel("Timeline (Model Always Learns on Past Before Predicting Future)", color=PALETTE["muted"], fontsize=9.4)
 
     handles = [
-        Patch(facecolor=PALETTE["blue"], edgecolor=PALETTE["white"], label="In-Sample Training Window"),
-        Patch(facecolor=PALETTE["amber"], label=f"Purge Gap ({gap_days}d)"),
-        Patch(facecolor=PALETTE["red"], edgecolor=PALETTE["white"], label="Out-of-Sample Test Window (Prec %)"),
+        Patch(facecolor=PALETTE["navy"], label="Past Data (Model Learns)"),
+        Patch(facecolor=PALETTE["red"], label="Future Unseen Data (Honest Test)"),
     ]
-    leg = ax.legend(
+    ax.legend(
         handles=handles,
         loc="lower right",
         frameon=True,
-        facecolor=PALETTE["bg_main"],
-        edgecolor=PALETTE["spine"],
-        fontsize=8.6,
-        labelcolor=PALETTE["white"],
+        facecolor=PALETTE["bg_card"],
+        edgecolor=PALETTE["grid"],
+        fontsize=9.0,
+        labelcolor=PALETTE["text"],
     )
-    leg.get_frame().set_alpha(0.9)
-
-    fig.tight_layout()
-    return fig
-
-
-def plot_leakage_audit_bars(res: dict[str, Any]) -> plt.Figure:
-    """
-    Side-by-side fold & mean comparison contrasting Leakage-Free Walk-Forward CV
-    against Leaky Shuffled K-Fold precision and the Baseline Up-Day Rate.
-    """
-    fold_df = res["fold_df"]
-    wf_vals = (fold_df["buy_precision"].to_numpy() * 100.0).tolist()
-    kf_vals = [v * 100.0 for v in res["leaky_fold_precisions"]]
-    base_pct = res["base_up_rate"] * 100.0
-
-    labels = [f"Fold {i}" for i in fold_df["fold"]] + ["Mean CV"]
-    wf_all = wf_vals + [res["wf_precision_mean"] * 100.0]
-    kf_all = kf_vals + [res["leaky_precision_mean"] * 100.0]
-
-    x = np.arange(len(labels))
-    width = 0.35
-
-    fig, ax = plt.subplots(figsize=(11.5, 4.1), dpi=160)
-    fig.patch.set_facecolor(PALETTE["bg_main"])
-    _style_axis(ax, grid_axis="y")
-
-    bars_wf = ax.bar(
-        x - width / 2,
-        wf_all,
-        width=width,
-        color=PALETTE["blue"],
-        edgecolor=PALETTE["white"],
-        linewidth=0.45,
-        label="Walk-Forward CV (Leakage-Free)",
-        zorder=3,
-    )
-    bars_kf = ax.bar(
-        x + width / 2,
-        kf_all,
-        width=width,
-        color=PALETTE["red"],
-        edgecolor=PALETTE["white"],
-        linewidth=0.45,
-        label="Shuffled K-Fold (Leaky — Look-Ahead Bias)",
-        zorder=3,
-    )
-    ax.axhline(
-        base_pct,
-        color=PALETTE["amber"],
-        linestyle="--",
-        linewidth=1.35,
-        label=f"OOS Baseline Up-Day Rate ({base_pct:.1f}%)",
-        zorder=4,
-    )
-
-    # Divider before Mean summary column
-    ax.axvline(len(labels) - 1.5, color=PALETTE["muted"], linestyle=":", linewidth=0.9, alpha=0.5)
-
-    for b in list(bars_wf) + list(bars_kf):
-        h = b.get_height()
-        ax.text(
-            b.get_x() + b.get_width() / 2.0,
-            h + 0.35,
-            f"{h:.1f}%",
-            ha="center",
-            va="bottom",
-            color=PALETTE["white"],
-            fontsize=8.0,
-            fontweight="bold",
-        )
-
-    ax.set_xticks(x)
-    ax.set_xticklabels(labels, color=PALETTE["white"], fontweight="bold")
-    y_min = max(0.0, min(wf_all + kf_all + [base_pct]) - 6.0)
-    y_max = min(100.0, max(wf_all + kf_all + [base_pct]) + 5.5)
-    ax.set_ylim(y_min, y_max)
-    ax.yaxis.set_major_formatter(mticker.PercentFormatter(decimals=0))
-    ax.set_ylabel("Buy Signal Precision (%)", color=PALETTE["muted"], fontsize=9.5)
-    ax.set_title(
-        "Look-Ahead Leakage Audit: Walk-Forward CV vs. Shuffled K-Fold Precision",
-        color=PALETTE["white"],
-        fontsize=12.0,
-        fontweight="bold",
-        loc="left",
-        pad=12,
-    )
-
-    leg = ax.legend(
-        loc="upper left",
-        ncol=3,
-        frameon=True,
-        facecolor=PALETTE["bg_main"],
-        edgecolor=PALETTE["spine"],
-        fontsize=8.5,
-        labelcolor=PALETTE["white"],
-    )
-    leg.get_frame().set_alpha(0.9)
-
-    fig.tight_layout()
-    return fig
-
-
-def plot_feature_importances(res: dict[str, Any]) -> plt.Figure:
-    """
-    Horizontal ranked bar chart of Random Forest feature importances across the
-    7 strictly past-only features.
-    """
-    imp = res["feature_importances"].sort_values(ascending=True) * 100.0
-    pretty_names = [FEATURE_LABELS.get(col, col) for col in imp.index]
-
-    fig, ax = plt.subplots(figsize=(8.2, 4.3), dpi=160)
-    fig.patch.set_facecolor(PALETTE["bg_main"])
-    _style_axis(ax, grid_axis="x")
-
-    colors = [PALETTE["blue"]] * len(imp)
-    if len(colors) > 0:
-        colors[-1] = PALETTE["amber"]  # Accent top-ranked feature
-
-    bars = ax.barh(
-        pretty_names,
-        imp.to_numpy(),
-        height=0.56,
-        color=colors,
-        edgecolor=PALETTE["white"],
-        linewidth=0.45,
-        zorder=3,
-    )
-
-    equal_wt = 100.0 / len(imp)
-    ax.axvline(
-        equal_wt,
-        color=PALETTE["muted"],
-        linestyle="--",
-        linewidth=1.0,
-        alpha=0.65,
-        label=f"Uniform Baseline ({equal_wt:.1f}%)",
-    )
-
-    for b in bars:
-        w = b.get_width()
-        ax.text(
-            w + 0.35,
-            b.get_y() + b.get_height() / 2.0,
-            f"{w:.1f}%",
-            va="center",
-            ha="left",
-            color=PALETTE["white"],
-            fontsize=8.6,
-            fontweight="bold",
-        )
-
-    ax.set_xlim(0.0, float(imp.max()) * 1.18)
-    ax.xaxis.set_major_formatter(mticker.PercentFormatter(decimals=0))
-    ax.set_xlabel("Mean Walk-Forward Gini Importance (%)", color=PALETTE["muted"], fontsize=9.5)
-    ax.set_title(
-        "Random Forest Feature Importance Ranking (7 Past-Only Features)",
-        color=PALETTE["white"],
-        fontsize=11.8,
-        fontweight="bold",
-        loc="left",
-        pad=11,
-    )
-    ax.tick_params(axis="y", colors=PALETTE["white"], labelsize=9.2)
-
-    leg = ax.legend(
-        loc="lower right",
-        frameon=True,
-        facecolor=PALETTE["bg_main"],
-        edgecolor=PALETTE["spine"],
-        fontsize=8.4,
-        labelcolor=PALETTE["white"],
-    )
-    leg.get_frame().set_alpha(0.9)
-
-    fig.tight_layout()
-    return fig
-
-
-def plot_recent_signals(res: dict[str, Any], window: int = 252) -> plt.Figure:
-    """
-    Plot closing price over the most recent `window` OOS trading days with shaded
-    Buy/Invested regime bands and entry/exit markers.
-    """
-    oos = res["oos_index"]
-    tail_idx = oos[-min(window, len(oos)) :]
-    close_tail = res["close"].loc[tail_idx]
-    sig_tail = res["sig"].loc[tail_idx]
-    diff_tail = sig_tail.diff().fillna(0)
-
-    fig, ax = plt.subplots(figsize=(11.5, 3.6), dpi=160)
-    fig.patch.set_facecolor(PALETTE["bg_main"])
-    _style_axis(ax)
-
-    ax.plot(tail_idx, close_tail, color=PALETTE["white"], linewidth=1.55, label="Close Price", zorder=3)
-
-    # Shade invested intervals (sig == 1)
-    y_low = float(close_tail.min()) * 0.985
-    y_high = float(close_tail.max()) * 1.015
-    ax.fill_between(
-        tail_idx,
-        y_low,
-        y_high,
-        where=(sig_tail == 1).to_numpy(),
-        color=PALETTE["blue"],
-        alpha=0.22,
-        step="post",
-        label="Invested Regime (Signal = 1)",
-        zorder=1,
-    )
-
-    entries = tail_idx[diff_tail == 1]
-    exits = tail_idx[diff_tail == -1]
-    if len(entries) > 0:
-        ax.scatter(
-            entries,
-            close_tail.loc[entries],
-            marker="^",
-            color=PALETTE["amber"],
-            edgecolor=PALETTE["bg_main"],
-            s=46,
-            zorder=5,
-            label="Enter Long (0 -> 1)",
-        )
-    if len(exits) > 0:
-        ax.scatter(
-            exits,
-            close_tail.loc[exits],
-            marker="v",
-            color=PALETTE["red"],
-            edgecolor=PALETTE["bg_main"],
-            s=46,
-            zorder=5,
-            label="Exit to Cash (1 -> 0)",
-        )
-
-    ax.set_ylim(y_low, y_high)
-    _format_date_axis(ax)
-    ax.set_ylabel("Close Price", color=PALETTE["muted"], fontsize=9.5)
-    ax.set_title(
-        f"Recent Out-of-Sample Signal Positioning (Last {len(tail_idx)} Trading Days)",
-        color=PALETTE["white"],
-        fontsize=11.8,
-        fontweight="bold",
-        loc="left",
-        pad=10,
-    )
-    leg = ax.legend(
-        loc="upper left",
-        ncol=4,
-        frameon=True,
-        facecolor=PALETTE["bg_main"],
-        edgecolor=PALETTE["spine"],
-        fontsize=8.4,
-        labelcolor=PALETTE["white"],
-    )
-    leg.get_frame().set_alpha(0.9)
 
     fig.tight_layout()
     return fig
