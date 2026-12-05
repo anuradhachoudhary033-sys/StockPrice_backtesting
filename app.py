@@ -6,16 +6,18 @@ for the Algorithmic Trading Strategy Backtester & Live Signal Generator.
 from __future__ import annotations
 
 import json
+import os
 from typing import Any
 
 import pandas as pd
 
 from engine import (
-    CUSTOM_TICKER_OPTION,
     DEMO_DATASET_OPTION,
     PALETTE,
     REPORT_DEFAULTS,
-    SIMPLE_STOCK_OPTIONS,
+    STARTER_STOCK_CATALOG,
+    fetch_twelvedata_prices,
+    format_stock_option,
     generate_live_signal,
     infer_currency_symbol,
     load_synthetic_data,
@@ -24,6 +26,7 @@ from engine import (
     plot_walk_forward_splits,
     run_full_pipeline,
     run_integrity_checks,
+    search_companies,
     serialize_results_json,
 )
 
@@ -367,6 +370,21 @@ _render_html(CUSTOM_CSS)
 # ---------------------------------------------------------------------------
 # Session State & Callbacks
 # ---------------------------------------------------------------------------
+PROVIDER_YAHOO = "Yahoo Finance (No Key Needed)"
+PROVIDER_TWELVEDATA = "Twelve Data (API Key)"
+
+
+def _get_default_twelvedata_key() -> str:
+    env_val = os.environ.get("TWELVE_DATA_API_KEY", "").strip()
+    if env_val:
+        return env_val
+    try:
+        sec_val = st.secrets.get("TWELVE_DATA_API_KEY", "")
+        return str(sec_val).strip() if sec_val else ""
+    except Exception:
+        return ""
+
+
 ADV_DEFAULTS: dict[str, Any] = {
     "p_n_splits": REPORT_DEFAULTS["n_splits"],
     "p_gap": REPORT_DEFAULTS["gap"],
@@ -375,20 +393,18 @@ ADV_DEFAULTS: dict[str, Any] = {
     "p_max_depth": REPORT_DEFAULTS["max_depth"],
     "p_min_samples_leaf": REPORT_DEFAULTS["min_samples_leaf"],
     "p_show_sma": False,
+    "p_provider": PROVIDER_YAHOO,
 }
 
 for k, v in ADV_DEFAULTS.items():
     if k not in st.session_state:
         st.session_state[k] = v
 
-ALL_STOCK_MODES = [
-    *SIMPLE_STOCK_OPTIONS.keys(),
-    CUSTOM_TICKER_OPTION,
-    DEMO_DATASET_OPTION,
-]
+if "p_td_api_key" not in st.session_state:
+    st.session_state["p_td_api_key"] = _get_default_twelvedata_key()
 
-if "p_stock_mode" not in st.session_state:
-    st.session_state["p_stock_mode"] = ALL_STOCK_MODES[0]
+if "p_search_query" not in st.session_state:
+    st.session_state["p_search_query"] = ""
 
 
 def _reset_report_defaults() -> None:
@@ -397,12 +413,18 @@ def _reset_report_defaults() -> None:
 
 
 def _switch_to_demo() -> None:
-    st.session_state["p_stock_mode"] = DEMO_DATASET_OPTION
+    st.session_state["p_search_query"] = ""
+    st.session_state["p_selected_stock"] = DEMO_DATASET_OPTION
 
 
 # ---------------------------------------------------------------------------
-# Cached Data & Backtest Runners
+# Cached Search, Data & Backtest Runners
 # ---------------------------------------------------------------------------
+@st.cache_data(ttl=3600, show_spinner=False)
+def _cached_search_companies(query: str) -> list[dict[str, str]]:
+    return search_companies(query=query, max_results=10)
+
+
 @st.cache_data(show_spinner=False)
 def _get_synthetic_close() -> pd.Series:
     return load_synthetic_data(n=2500, seed=42)
@@ -411,6 +433,11 @@ def _get_synthetic_close() -> pd.Series:
 @st.cache_data(ttl=900, show_spinner=False)
 def _get_live_close(symbol: str, period: str) -> pd.Series:
     return load_yfinance_data(symbol=symbol, period=period)
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def _get_twelvedata_close(symbol: str, api_key: str, outputsize: int) -> pd.Series:
+    return fetch_twelvedata_prices(symbol=symbol, api_key=api_key, outputsize=outputsize)
 
 
 @st.cache_data(show_spinner=False)
@@ -463,25 +490,51 @@ _render_html(
 )
 
 PERIOD_MAP = {
-    "2 Years": "2y",
-    "5 Years": "5y",
-    "10 Years": "10y",
+    "2 Years": ("2y", 520),
+    "5 Years": ("5y", 1300),
+    "10 Years": ("10y", 2500),
 }
 
-c_stock, c_range, c_btn = st.columns([2.2, 1.15, 1.0], gap="small")
+# Part A: Global / India Company Search Input
+search_query = st.text_input(
+    "🔍 Search Any Company (India NSE/BSE or Global)",
+    placeholder="Type any company name or ticker (e.g., Tata Motors, Zomato, Apple, Infosys)...",
+    key="p_search_query",
+).strip()
+
+# Build dynamic stock options from live search (or starter list when empty)
+option_lookup: dict[str, dict[str, str]] = {}
+if search_query:
+    with st.spinner(f"Searching global exchanges for '{search_query}'..."):
+        live_matches = _cached_search_companies(search_query)
+    if live_matches:
+        for item in live_matches:
+            option_lookup[format_stock_option(item)] = item
+    else:
+        direct_sym = search_query.upper()
+        fallback_item = {"symbol": direct_sym, "shortname": direct_sym, "exchange": "Direct Symbol"}
+        option_lookup[format_stock_option(fallback_item)] = fallback_item
+else:
+    for item in STARTER_STOCK_CATALOG:
+        option_lookup[format_stock_option(item)] = item
+
+matching_options = [*option_lookup.keys(), DEMO_DATASET_OPTION]
+if st.session_state.get("p_selected_stock") not in matching_options:
+    st.session_state["p_selected_stock"] = matching_options[0]
+
+c_stock, c_range, c_btn = st.columns([2.25, 1.05, 1.0], gap="small")
 
 with c_stock:
     stock_choice = st.selectbox(
-        "Choose Stock / Mode",
-        options=ALL_STOCK_MODES,
-        key="p_stock_mode",
+        "Select Matching Stock",
+        options=matching_options,
+        key="p_selected_stock",
     )
 
 is_demo_mode = stock_choice == DEMO_DATASET_OPTION
-is_custom_mode = stock_choice == CUSTOM_TICKER_OPTION
 
 period_code = "5y"
-period_label = "5 Years"
+td_outputsize = 1300
 with c_range:
     if not is_demo_mode:
         period_label = st.selectbox(
@@ -489,7 +542,7 @@ with c_range:
             options=list(PERIOD_MAP.keys()),
             index=1,  # Default: 5 Years
         )
-        period_code = PERIOD_MAP[period_label]
+        period_code, td_outputsize = PERIOD_MAP[period_label]
     else:
         _render_html(
             "<div style='padding-top: 1.85rem; font-size: 0.84rem; color: #64748B;'>"
@@ -506,16 +559,31 @@ with c_btn:
     if refresh_clicked:
         st.cache_data.clear()
 
-custom_symbol = "AAPL"
-if is_custom_mode:
-    custom_symbol = st.text_input(
-        "Enter Yahoo Finance Ticker Symbol",
-        value="AAPL",
-        placeholder="Examples: SBIN.NS, BAJFINANCE.NS, TSLA, GOOGL",
-    ).strip().upper()
-
 # Collapsed Advanced Settings (Zero Slider Clutter on Main Screen)
 with st.expander("⚙️ Advanced Model Settings (Report Defaults)", expanded=False):
+    prov_c1, prov_c2 = st.columns([1.2, 1.8], gap="medium")
+    with prov_c1:
+        data_provider = st.selectbox(
+            "Market Data Provider",
+            options=[PROVIDER_YAHOO, PROVIDER_TWELVEDATA],
+            key="p_provider",
+            help="Yahoo Finance works immediately with zero setup. Twelve Data is an optional API-key fallback.",
+        )
+    with prov_c2:
+        if data_provider == PROVIDER_TWELVEDATA:
+            td_api_key = st.text_input(
+                "Twelve Data API Key",
+                type="password",
+                key="p_td_api_key",
+                placeholder="Paste your Twelve Data API key (or set TWELVE_DATA_API_KEY in secrets/env)",
+            ).strip()
+        else:
+            td_api_key = st.session_state.get("p_td_api_key", "")
+            _render_html(
+                "<div style='padding-top: 1.85rem; font-size: 0.83rem; color: #64748B;'>"
+                "✅ Zero-setup live feed active via Yahoo Finance (NSE, BSE, NASDAQ, NYSE &amp; global indices).</div>"
+            )
+
     adv1, adv2, adv3 = st.columns(3, gap="medium")
     with adv1:
         n_splits = st.slider("Walk-Forward Rounds (Folds)", 3, 8, step=1, key="p_n_splits")
@@ -542,21 +610,25 @@ with st.expander("⚙️ Advanced Model Settings (Report Defaults)", expanded=Fa
 # ---------------------------------------------------------------------------
 display_name = "Report Demo Dataset"
 ticker_symbol = "SYNTH-DEMO"
+exchange_name = ""
 
 try:
     if is_demo_mode:
         close_series = _get_synthetic_close()
         display_name = "Report Demo Dataset (Synthetic)"
         ticker_symbol = "SYNTHETIC"
-    elif is_custom_mode:
-        display_name = f"Custom Stock ({custom_symbol})" if custom_symbol else "Custom Stock"
-        ticker_symbol = custom_symbol
-        with st.spinner(f"Fetching latest market prices for {ticker_symbol}..."):
-            close_series = _get_live_close(ticker_symbol, period_code)
     else:
-        display_name, ticker_symbol = SIMPLE_STOCK_OPTIONS[stock_choice]
-        with st.spinner(f"Fetching latest market prices for {display_name} ({ticker_symbol})..."):
-            close_series = _get_live_close(ticker_symbol, period_code)
+        selected_meta = option_lookup[stock_choice]
+        display_name = selected_meta["shortname"]
+        ticker_symbol = selected_meta["symbol"]
+        exchange_name = selected_meta["exchange"]
+
+        if data_provider == PROVIDER_TWELVEDATA:
+            with st.spinner(f"Fetching daily prices from Twelve Data for {display_name} ({ticker_symbol})..."):
+                close_series = _get_twelvedata_close(ticker_symbol, td_api_key, td_outputsize)
+        else:
+            with st.spinner(f"Fetching latest market prices for {display_name} ({ticker_symbol})..."):
+                close_series = _get_live_close(ticker_symbol, period_code)
 except ValueError as err:
     st.error(f"**Could not load stock data:** {err}")
     st.button("Switch to Report Demo Dataset (Synthetic)", on_click=_switch_to_demo)
@@ -577,7 +649,11 @@ with st.spinner("Generating live signal and running honest walk-forward backtest
         min_samples_leaf=int(min_samples_leaf),
     )
 
-currency_sym = infer_currency_symbol(None if is_demo_mode else ticker_symbol, is_demo=is_demo_mode)
+currency_sym = infer_currency_symbol(
+    None if is_demo_mode else ticker_symbol,
+    is_demo=is_demo_mode,
+    exchange=exchange_name,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -605,12 +681,18 @@ demo_pill_html = (
     else ""
 )
 
+asset_sub = (
+    f"{display_name} &bull; <strong>{ticker_symbol}</strong> &bull; {exchange_name}"
+    if exchange_name
+    else f"{display_name} &bull; <strong>{ticker_symbol}</strong>"
+)
+
 _render_html(
     f"""
     <div class="signal-card {card_cls}">
         <div class="signal-top-row">
             <div>
-                <div class="signal-asset-label">{display_name} &bull; <strong>{ticker_symbol}</strong></div>
+                <div class="signal-asset-label">{asset_sub}</div>
                 <div class="signal-badge {badge_cls}">{signal_headline}</div>
                 {demo_pill_html}
             </div>

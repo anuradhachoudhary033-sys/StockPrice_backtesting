@@ -14,6 +14,7 @@ from engine import (
     LISTED_COMPANIES,
     build_dataset,
     compute_features,
+    fetch_twelvedata_prices,
     generate_live_signal,
     load_synthetic_data,
     load_yfinance_data,
@@ -21,6 +22,7 @@ from engine import (
     run_full_pipeline,
     run_integrity_checks,
     run_walk_forward_cv,
+    search_companies,
 )
 
 import matplotlib.pyplot as plt
@@ -250,3 +252,74 @@ def test_tc08_generate_live_signal_zero_leakage(synthetic_close):
     assert "10d vs 50d Trend" in snap
     assert "10-Day Volatility" in snap
     assert len(live["indicator_rows"]) == 7
+
+
+def test_tc09_search_companies_and_twelvedata_loader(monkeypatch):
+    """
+    Verify `search_companies` filters to EQUITY/INDEX with shortname->longname
+    fallback, and `fetch_twelvedata_prices` parses reverse-chronological daily
+    bars into an ascending timezone-naive Close Series.
+    """
+    import requests
+    import yfinance as yf
+
+    class DummySearch:
+        def __init__(self, query: str, max_results: int = 10):
+            self.quotes = [
+                {
+                    "symbol": "INFY.NS",
+                    "shortname": "Infosys Ltd",
+                    "quoteType": "EQUITY",
+                    "exchDisp": "NSE",
+                },
+                {
+                    "symbol": "SOME_ETF",
+                    "shortname": "Ignored ETF",
+                    "quoteType": "ETF",
+                    "exchDisp": "NYSE",
+                },
+                {
+                    "symbol": "^NSEI",
+                    "longname": "NIFTY 50",
+                    "quoteType": "INDEX",
+                    "exchange": "NSI",
+                },
+            ]
+
+    monkeypatch.setattr(yf, "Search", DummySearch)
+    hits = search_companies("Infosys", max_results=10)
+    assert hits == [
+        {"symbol": "INFY.NS", "shortname": "Infosys Ltd", "exchange": "NSE"},
+        {"symbol": "^NSEI", "shortname": "NIFTY 50", "exchange": "NSE"},
+    ]
+
+    captured_params: dict = {}
+
+    class DummyResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            # Reverse-chronological order, just like Twelve Data's live API
+            dates = pd.bdate_range("2022-01-03", periods=260)[::-1]
+            return {
+                "status": "ok",
+                "values": [
+                    {"datetime": d.strftime("%Y-%m-%d"), "close": str(1500.0 + i)}
+                    for i, d in enumerate(dates)
+                ],
+            }
+
+    def dummy_get(url, params=None, timeout=15):
+        assert url == "https://api.twelvedata.com/time_series"
+        captured_params.update(params or {})
+        return DummyResponse()
+
+    monkeypatch.setattr(requests, "get", dummy_get)
+    s = fetch_twelvedata_prices("INFY.NS", api_key="test_key_123", outputsize=2500)
+    assert captured_params["symbol"] == "INFY"
+    assert captured_params["exchange"] == "NSE"
+    assert captured_params["interval"] == "1day"
+    assert len(s) == 260
+    assert s.index.is_monotonic_increasing
+    assert s.index.tz is None

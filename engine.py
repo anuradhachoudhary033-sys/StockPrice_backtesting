@@ -109,15 +109,109 @@ SIMPLE_STOCK_OPTIONS: dict[str, tuple[str, str]] = {
     "NVIDIA - NVDA": ("NVIDIA", "NVDA"),
 }
 
+# Default starter stocks when the live search box is empty ("Company Name (TICKER) — Exchange")
+STARTER_STOCK_CATALOG: list[dict[str, str]] = [
+    {"symbol": "RELIANCE.NS", "shortname": "Reliance Industries", "exchange": "NSE"},
+    {"symbol": "TCS.NS", "shortname": "Tata Consultancy Services", "exchange": "NSE"},
+    {"symbol": "INFY.NS", "shortname": "Infosys", "exchange": "NSE"},
+    {"symbol": "HDFCBANK.NS", "shortname": "HDFC Bank", "exchange": "NSE"},
+    {"symbol": "SBIN.NS", "shortname": "State Bank of India", "exchange": "NSE"},
+    {"symbol": "^NSEI", "shortname": "NIFTY 50 Index", "exchange": "NSE"},
+    {"symbol": "AAPL", "shortname": "Apple Inc.", "exchange": "NASDAQ"},
+    {"symbol": "MSFT", "shortname": "Microsoft Corp.", "exchange": "NASDAQ"},
+    {"symbol": "NVDA", "shortname": "NVIDIA Corp.", "exchange": "NASDAQ"},
+]
 
-def infer_currency_symbol(symbol: str | None, is_demo: bool = False) -> str:
-    """Return '₹' for Indian tickers, '$' for US/global tickers, or '' for synthetic demo."""
+_EXCHANGE_DISPLAY_MAP: dict[str, str] = {
+    "NSI": "NSE",
+    "BOM": "BSE",
+    "NMS": "NASDAQ",
+    "NGM": "NASDAQ",
+    "NYQ": "NYSE",
+}
+
+
+def format_stock_option(item: dict[str, str]) -> str:
+    """Format a stock dict as 'Company Name (TICKER) — Exchange'."""
+    return f"{item['shortname']} ({item['symbol']}) — {item['exchange']}"
+
+
+def infer_currency_symbol(
+    symbol: str | None,
+    is_demo: bool = False,
+    exchange: str | None = None,
+) -> str:
+    """Return '₹' for Indian (NSE/BSE) tickers, '$' for US/global tickers, or '' for synthetic demo."""
     if is_demo or not symbol:
         return ""
     s = symbol.strip().upper()
-    if s.endswith(".NS") or s.endswith(".BO") or s in {"^NSEI", "^BSESN", "^NSEBANK"}:
+    ex = (exchange or "").strip().upper()
+    if (
+        s.endswith(".NS")
+        or s.endswith(".BO")
+        or s in {"^NSEI", "^BSESN", "^NSEBANK"}
+        or ex in {"NSE", "BSE", "NSI", "BOM"}
+    ):
         return "₹"
     return "$"
+
+
+def search_companies(query: str, max_results: int = 10) -> list[dict[str, str]]:
+    """
+    Search global & Indian (NSE/BSE) listed companies and indices via
+    `yfinance.Search(query, max_results=max_results).quotes`.
+
+    Filters strictly to `quoteType` in `{"EQUITY", "INDEX"}` and returns a
+    clean list of dicts with `symbol`, `shortname` (fallback to `longname`),
+    and `exchange`.
+    """
+    clean_q = (query or "").strip()
+    if not clean_q:
+        return []
+
+    try:
+        import yfinance as yf
+
+        quotes = yf.Search(clean_q, max_results=int(max_results)).quotes or []
+    except Exception:
+        return []
+
+    results: list[dict[str, str]] = []
+    seen_symbols: set[str] = set()
+
+    for q in quotes:
+        if not isinstance(q, dict):
+            continue
+        q_type = str(q.get("quoteType") or "").strip().upper()
+        if q_type not in {"EQUITY", "INDEX"}:
+            continue
+
+        sym = str(q.get("symbol") or "").strip().upper()
+        if not sym or sym in seen_symbols:
+            continue
+
+        name = (
+            q.get("shortname")
+            or q.get("shortName")
+            or q.get("longname")
+            or q.get("longName")
+            or sym
+        )
+        raw_exch = str(q.get("exchDisp") or q.get("exchange") or "Global").strip()
+        exch = _EXCHANGE_DISPLAY_MAP.get(raw_exch.upper(), raw_exch)
+
+        seen_symbols.add(sym)
+        results.append(
+            {
+                "symbol": sym,
+                "shortname": str(name).strip(),
+                "exchange": exch,
+            }
+        )
+        if len(results) >= int(max_results):
+            break
+
+    return results
 
 
 # ---------------------------------------------------------------------------
@@ -210,6 +304,93 @@ def load_yfinance_data(symbol: str, period: str = "5y") -> pd.Series:
     else:
         close.attrs["as_of"] = close.index[-1].strftime("%d %b %Y")
     return close
+
+
+def fetch_twelvedata_prices(
+    symbol: str,
+    api_key: str,
+    outputsize: int = 2500,
+) -> pd.Series:
+    """
+    Fetch daily closing prices from Twelve Data (`https://api.twelvedata.com/time_series`),
+    sorted chronologically ascending, returning a timezone-naive Pandas `Close` Series.
+
+    Automatically maps Yahoo-style `.NS` / `.BO` Indian suffixes to Twelve Data's
+    `exchange=NSE` / `exchange=BSE` parameters.
+    """
+    if not symbol or not str(symbol).strip():
+        raise ValueError("Please provide a valid stock ticker symbol.")
+    if not api_key or not str(api_key).strip():
+        raise ValueError(
+            "A Twelve Data API key is required when Twelve Data is selected (or switch back to Yahoo Finance — No Key Needed)."
+        )
+
+    import requests
+
+    raw_sym = str(symbol).strip().upper()
+    params: dict[str, Any] = {
+        "interval": "1day",
+        "outputsize": int(outputsize),
+        "apikey": str(api_key).strip(),
+        "format": "JSON",
+    }
+    if raw_sym.endswith(".NS"):
+        params["symbol"] = raw_sym[:-3]
+        params["exchange"] = "NSE"
+    elif raw_sym.endswith(".BO"):
+        params["symbol"] = raw_sym[:-3]
+        params["exchange"] = "BSE"
+    else:
+        params["symbol"] = raw_sym
+
+    try:
+        resp = requests.get(
+            "https://api.twelvedata.com/time_series",
+            params=params,
+            timeout=15,
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+    except Exception as exc:
+        raise ValueError(f"Unable to reach Twelve Data API for '{raw_sym}': {exc}") from exc
+
+    if not isinstance(payload, dict) or payload.get("status") == "error" or "values" not in payload:
+        msg = payload.get("message", "No daily time_series values returned.") if isinstance(payload, dict) else "Invalid response."
+        raise ValueError(f"Twelve Data error for '{raw_sym}': {msg}")
+
+    records = payload.get("values") or []
+    if not records:
+        raise ValueError(f"Twelve Data returned 0 price bars for '{raw_sym}'.")
+
+    raw_df = pd.DataFrame(records)
+    if "datetime" not in raw_df.columns or "close" not in raw_df.columns:
+        raise ValueError(f"Twelve Data response for '{raw_sym}' is missing 'datetime' or 'close' fields.")
+
+    dt_idx = pd.to_datetime(raw_df["datetime"], errors="coerce")
+    if getattr(dt_idx.dt, "tz", None) is not None:
+        dt_idx = dt_idx.dt.tz_localize(None)
+    dt_idx = dt_idx.dt.normalize()
+
+    prices = pd.to_numeric(raw_df["close"], errors="coerce")
+    clean = (
+        pd.DataFrame({"Date": dt_idx, "close": prices})
+        .dropna(subset=["Date", "close"])
+        .loc[lambda d: d["close"] > 0]
+        .sort_values("Date", kind="mergesort")
+        .drop_duplicates(subset=["Date"], keep="last")
+        .set_index("Date")["close"]
+    )
+
+    if len(clean) < 200:
+        raise ValueError(
+            f"Twelve Data returned only {len(clean)} valid trading days for '{raw_sym}'. "
+            "At least 200 daily observations are required for 50-day rolling features and walk-forward CV."
+        )
+
+    clean.name = "close"
+    clean.index.name = "Date"
+    clean.attrs["as_of"] = f"{clean.index[-1].strftime('%d %b %Y')} (Twelve Data)"
+    return clean
 
 
 def load_csv_data(file_or_buffer: Any) -> pd.Series:
@@ -1030,7 +1211,7 @@ def _style_fintech_axis(ax: plt.Axes, grid_axis: str = "y") -> None:
 
 
 def _format_date_axis(ax: plt.Axes) -> None:
-    locator = mdates.AutoDateLocator(minticks=5, maxticks=9)
+    locator = mdates.AutoDateLocator(minticks=3, maxticks=10)
     formatter = mdates.ConciseDateFormatter(locator)
     ax.xaxis.set_major_locator(locator)
     ax.xaxis.set_major_formatter(formatter)
